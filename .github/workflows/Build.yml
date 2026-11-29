@@ -316,6 +316,49 @@ jobs:
             done
           fi
 
+      - name: BPF source audit (report only, never fails the build)
+        if: ${{ inputs.enable_bpf }}
+        working-directory: kernel
+        run: |
+          H=include/uapi/linux/bpf.h
+          {
+            echo "### BPF source audit"
+            echo "| Feature | Status |"
+            echo "|---|---|"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          chk() {   # $1 label, $2 file, $3 grep pattern
+            if [ -f "$2" ] && grep -q "$3" "$2"; then s="present"; else s="MISSING"; fi
+            echo "$1: $s"
+            echo "| $1 | $s |" >> "$GITHUB_STEP_SUMMARY"
+          }
+
+          KV=$(make -s kernelversion)
+          echo "Kernel version: $KV"
+          echo "| kernel version | $KV (Android 15 bpfloader wants 4.19.236+) |" >> "$GITHUB_STEP_SUMMARY"
+          SUB=$(echo "$KV" | cut -d. -f3)
+          if [ "$(echo "$KV" | cut -d. -f1-2)" = "4.19" ] && [ "${SUB:-0}" -lt 236 ]; then
+            echo "::warning::Kernel is $KV, Android 15+ expects 4.19.236 or newer"
+          fi
+
+          # ktime_get_boot_ns: Android's Connectivity/tethering eBPF programs use it
+          # (upstream 5.8, backported to Android Common Kernel 4.14+)
+          for h in ktime_get_boot_ns skb_load_bytes_relative get_socket_cookie get_socket_uid skb_change_head get_current_cgroup_id; do
+            chk "helper $h" "$H" "FN($h)"
+          done
+
+          # Newer than 4.19 mainline: only needed for bpftrace / CO-RE style tools
+          for h in probe_read_user probe_read_kernel probe_read_user_str probe_read_kernel_str send_signal ringbuf_output; do
+            chk "helper $h (optional)" "$H" "FN($h)"
+          done
+
+          chk "BTF support"        kernel/bpf/btf.c     "btf_parse"
+          chk "cgroup BPF"         kernel/bpf/cgroup.c  "__cgroup_bpf_run_filter_skb"
+          chk "xt_bpf match"       net/netfilter/xt_bpf.c "bpf_prog_create"
+
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+          echo "Anything MISSING: drop a .patch into patches/bpf/ (applied automatically) or use the patch_urls input." >> "$GITHUB_STEP_SUMMARY"
+
       - name: Configure kernel
         working-directory: kernel
         env:
