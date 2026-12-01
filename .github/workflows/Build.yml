@@ -23,7 +23,7 @@ on:
           - proton
         default: aosp
       enable_bpf:
-        description: "Enable BPF configs (build fails early if they do not stick)"
+        description: "Enable BPF + Android runtime configs: PSI, EROFS, FUSE (build fails early if they do not stick)"
         type: boolean
         default: true
       include_dtb:
@@ -58,8 +58,11 @@ env:
   CCACHE_COMPRESS: "1"
   CCACHE_MAXSIZE: 5G
   # Required by Android netd / eBPF on a 4.19 kernel
-  BPF_REQUIRED: "BPF BPF_SYSCALL BPF_JIT CGROUP_BPF NET_CLS_BPF NET_ACT_BPF NET_CLS_ACT NET_SCH_INGRESS NETFILTER_XT_MATCH_BPF"
-  BPF_OPTIONAL: "BPF_JIT_ALWAYS_ON BPF_EVENTS"
+  BPF_REQUIRED: "BPF BPF_SYSCALL BPF_JIT BPF_JIT_ALWAYS_ON CGROUP_BPF SOCK_CGROUP_DATA NET_CLS_BPF NET_ACT_BPF NET_CLS_ACT NET_SCH_INGRESS NETFILTER_XT_MATCH_BPF BPF_EVENTS BPF_STREAM_PARSER"
+  # Android runtime: PSI for lmkd (A14-A16), EROFS for ColorOS 16 system/product/vendor, FUSE for storage
+  ANDROID_REQUIRED: "PSI EROFS_FS FUSE_FS"
+  # EROFS sub-features (xattr/ACL/security labels/compression); STAGING is needed when EROFS lives in drivers/staging (4.19)
+  ANDROID_OPTIONAL: "STAGING EROFS_FS_XATTR EROFS_FS_POSIX_ACL EROFS_FS_SECURITY EROFS_FS_ZIP"
 
 jobs:
   build:
@@ -356,6 +359,21 @@ jobs:
           chk "cgroup BPF"         kernel/bpf/cgroup.c  "__cgroup_bpf_run_filter_skb"
           chk "xt_bpf match"       net/netfilter/xt_bpf.c "bpf_prog_create"
 
+          # Android runtime features
+          chk "PSI (lmkd)"         kernel/sched/psi.c   "psi_"
+          if [ -d fs/erofs ]; then
+            s="present (fs/erofs)"
+          elif [ -d drivers/staging/erofs ]; then
+            s="present (drivers/staging/erofs, needs CONFIG_STAGING)"
+          else
+            s="MISSING (backport EROFS or EROFS_FS will fail the config check)"
+          fi
+          echo "EROFS: $s"
+          echo "| EROFS | $s |" >> "$GITHUB_STEP_SUMMARY"
+          if [ -d fs/fuse ]; then s="present"; else s="MISSING"; fi
+          echo "FUSE: $s"
+          echo "| FUSE | $s |" >> "$GITHUB_STEP_SUMMARY"
+
           echo "" >> "$GITHUB_STEP_SUMMARY"
           echo "Anything MISSING: drop a .patch into patches/bpf/ (applied automatically) or use the patch_urls input." >> "$GITHUB_STEP_SUMMARY"
 
@@ -371,9 +389,11 @@ jobs:
           : > ci.config
           echo 'CONFIG_DEBUG_INFO=n' >> ci.config
           if [ "$BPF" = "true" ]; then
-            for c in $BPF_REQUIRED $BPF_OPTIONAL; do
+            for c in $BPF_REQUIRED $ANDROID_REQUIRED $ANDROID_OPTIONAL; do
               echo "CONFIG_${c}=y" >> ci.config
             done
+            # lmkd needs PSI active by default (no psi=1 on the cmdline required)
+            echo 'CONFIG_PSI_DEFAULT_DISABLED=n' >> ci.config
           fi
 
           kmake "$DEFCONFIG"
@@ -423,8 +443,8 @@ jobs:
           done
 
           if [ "$BPF" = "true" ]; then
-            echo "#### BPF" >> "$GITHUB_STEP_SUMMARY"
-            for c in $BPF_REQUIRED; do
+            echo "#### BPF + Android runtime" >> "$GITHUB_STEP_SUMMARY"
+            for c in $BPF_REQUIRED $ANDROID_REQUIRED; do
               if grep -q "^CONFIG_${c}=y" out/.config; then
                 echo "OK      CONFIG_${c}"
                 echo "- OK: CONFIG_${c}" >> "$GITHUB_STEP_SUMMARY"
@@ -435,8 +455,13 @@ jobs:
                 FAIL=1
               fi
             done
-            for c in $BPF_OPTIONAL; do
-              grep -q "^CONFIG_${c}=y" out/.config || echo "::warning::Optional CONFIG_${c} is not enabled"
+            for c in $ANDROID_OPTIONAL; do
+              if grep -q "^CONFIG_${c}=y" out/.config; then
+                echo "- OK (optional): CONFIG_${c}" >> "$GITHUB_STEP_SUMMARY"
+              else
+                echo "::warning::Optional CONFIG_${c} is not enabled"
+                echo "- not enabled (optional): CONFIG_${c}" >> "$GITHUB_STEP_SUMMARY"
+              fi
             done
           fi
 
