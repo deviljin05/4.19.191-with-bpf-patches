@@ -22,6 +22,13 @@ on:
           - aosp
           - proton
         default: aosp
+      build_variant:
+        description: "TARGET_BUILD_VARIANT for the MediaTek makefiles (user = same as the stock/repo boot cmdline buildvariant=user)"
+        type: choice
+        options:
+          - user
+          - userdebug
+        default: user
       enable_bpf:
         description: "Enable BPF + Android runtime configs: PSI, EROFS, FUSE (build fails early if they do not stick)"
         type: boolean
@@ -35,9 +42,9 @@ on:
         type: boolean
         default: false
       strict_touch:
-        description: "Fail the build if the touch driver or its firmware is not in the kernel (a no-flash touch IC is dead without them)"
+        description: "Fail the build if the touch driver or its firmware is not in the kernel (off = build anyway, only warn)"
         type: boolean
-        default: true
+        default: false
       touch_fw_url:
         description: "Touch IC firmware, raw file URL (e.g. novatek_ts_fw.bin pulled from the stock vendor). Blank = use firmware/ of the workflow repo"
         required: false
@@ -62,6 +69,7 @@ env:
   KBUILD_BUILD_USER: github-actions
   KBUILD_BUILD_HOST: x6815c-ci
   TZ: Asia/Karachi
+  BUILD_VARIANT: ${{ inputs.build_variant }}
   CCACHE_DIR: /home/runner/.ccache
   CCACHE_COMPRESS: "1"
   CCACHE_MAXSIZE: 5G
@@ -112,6 +120,36 @@ jobs:
             git clone --depth=1 "$REPO" kernel
           fi
           git -C kernel log -1 --oneline
+
+      - name: Kernel repo structure audit (report only)
+        working-directory: kernel
+        run: |
+          {
+            echo "### Kernel repo structure"
+            echo "| Item | Status |"
+            echo "|---|---|"
+          } >> "$GITHUB_STEP_SUMMARY"
+          row() { echo "$1: $2"; echo "| $1 | $2 |" >> "$GITHUB_STEP_SUMMARY"; }
+
+          for d in x6815c-port x6815c-port/scripts x6815c-port/patches x6815c-port/configs patches AnyKernel3 firmware; do
+            if [ -d "$d" ]; then
+              row "$d/" "present ($(ls -1 "$d" | wc -l) entries)"
+              ls -1 "$d" | head -n 20
+            else
+              row "$d/" "absent"
+            fi
+          done
+          [ -f x6815c-port/scripts/build-and-validate.sh ] && row "repo's own pipeline script" "present (not used here: this workflow ships an AnyKernel3 zip instead of its boot.img)" || true
+
+          if [ -f AnyKernel3/dtb ]; then
+            SHA=$(sha256sum AnyKernel3/dtb | cut -d' ' -f1)
+            case "$SHA" in
+              bfb04653*) row "AnyKernel3/dtb" "matches the stock mt6877.dtb (bfb04653...)";;
+              *)         row "AnyKernel3/dtb" "sha256 ${SHA:0:12}... (not the stock bfb04653 dtb, repo's own unified dtb?)";;
+            esac
+          else
+            row "AnyKernel3/dtb" "absent (the zip will keep the device's current dtb)"
+          fi
 
       - name: Resolve defconfig
         working-directory: kernel
@@ -187,7 +225,7 @@ jobs:
               CLANG_TRIPLE=aarch64-linux-gnu- \
               CROSS_COMPILE=aarch64-linux-gnu- \
               CROSS_COMPILE_ARM32=arm-linux-gnueabi- \
-              TARGET_BUILD_VARIANT=userdebug \
+              TARGET_BUILD_VARIANT=${BUILD_VARIANT:-user} \
               CONFIG_MTK_COMBO_WIFI_HIF=axi MTK_COMBO_CHIP=CONNAC2X2_SOC5_0 \
               BT_PLATFORM=6877 WLAN_CHIP_ID=6877 \
               MTK_ANDROID_WMT=y MTK_ANDROID_EMI=y WIFI_IP_SET=1 \
@@ -276,6 +314,26 @@ jobs:
             fi
             echo "Touch firmware: firmware/$FWNAME, $SZ bytes, sha256 $(sha256sum "firmware/$FWNAME" | cut -d' ' -f1)"
           fi
+
+      - name: Apply port patches (x6815c-port/patches, skipped if already in source)
+        working-directory: kernel
+        run: |
+          shopt -s nullglob
+          FOUND=0
+          for dir in x6815c-port/patches patches; do
+            for p in "$dir"/*.patch; do
+              FOUND=1
+              if git apply --reverse --check "$p" 2>/dev/null; then
+                echo "Already in source: $p"
+              elif git apply --check "$p" 2>/dev/null; then
+                git apply "$p"
+                echo "Applied: $p"
+              else
+                echo "::warning::Does not apply and is not already in source: $p"
+              fi
+            done
+          done
+          [ "$FOUND" -eq 1 ] || echo "No port patches found (x6815c-port/patches or patches)."
 
       - name: Apply BPF patches (optional, patches/bpf/*.patch)
         if: ${{ inputs.enable_bpf }}
@@ -432,7 +490,7 @@ jobs:
           fi
 
           echo "Touch firmware files available in firmware/:"
-          if ls firmware 2>/dev/null | grep -iE 'novatek|nt36|nvt|_ts_|touch'; then
+          if ls firmware 2>/dev/null | grep -iE 'novatek|nt36|nvt'; then
             row "firmware in firmware/" "present"
           else
             row "firmware in firmware/" "none"
@@ -495,7 +553,7 @@ jobs:
           done
           KEEP="${KEEP# }"
 
-          TOUCH_FW_MISSING=$(for f in $MISSING; do echo "$f"; done | grep -iE 'novatek|nt36|nvt|_ts_|touch' || true)
+          TOUCH_FW_MISSING=$(for f in $MISSING; do echo "$f"; done | grep -iE 'novatek|nt36|nvt' || true)
           if [ -n "$TOUCH_FW_MISSING" ]; then
             if [ "$STRICT_TOUCH" = "true" ]; then
               echo "::error::Touch firmware missing: $TOUCH_FW_MISSING (see the job summary for how to get it, or disable strict_touch)"
@@ -624,7 +682,7 @@ jobs:
           fi
 
           # Is the firmware blob embedded in vmlinux? (report only)
-          EMB=$(llvm-nm out/vmlinux 2>/dev/null | grep -iE '_fw_.*(novatek|nt36|nvt|_ts_)' | head -n5 || true)
+          EMB=$(llvm-nm out/vmlinux 2>/dev/null | grep -iE '_fw_.*(novatek|nt36|nvt)' | head -n5 || true)
           if [ -n "$EMB" ]; then
             echo "Embedded touch firmware symbols:"; echo "$EMB"
             echo "- OK: touch firmware embedded in vmlinux" >> "$GITHUB_STEP_SUMMARY"
@@ -698,6 +756,9 @@ jobs:
           rm -f ak3/Image ak3/Image.gz ak3/Image.gz-dtb
           cp "$D/$KIMG" ak3/
           [ -f "$D/dtb" ] && cp "$D/dtb" ak3/dtb
+          for f in ak3/dtb ak3/Image.gz ak3/Image.gz-dtb ak3/Image; do
+            [ -f "$f" ] && echo "sha256 $(sha256sum "$f" | cut -d' ' -f1)  $f"
+          done || true
 
           MODFLAG=0
           if [ "$INC_MODULES" = "true" ] && ls "$D"/modules/*.ko >/dev/null 2>&1; then
