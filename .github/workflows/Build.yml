@@ -34,6 +34,14 @@ on:
         description: "Ship built .ko files in the zip (experimental, off = keep stock vendor modules)"
         type: boolean
         default: false
+      strict_touch:
+        description: "Fail the build if the touch driver or its firmware is not in the kernel (a no-flash touch IC is dead without them)"
+        type: boolean
+        default: true
+      touch_fw_url:
+        description: "Touch IC firmware, raw file URL (e.g. novatek_ts_fw.bin pulled from the stock vendor). Blank = use firmware/ of the workflow repo"
+        required: false
+        default: ""
       patch_urls:
         description: "Extra patches: raw .patch/.diff URLs, space or newline separated (applied in order, build fails if one does not apply)"
         required: false
@@ -201,6 +209,8 @@ jobs:
 
       - name: Fix known source issues (Kconfig, Makefiles, firmware)
         working-directory: kernel
+        env:
+          TOUCH_FW_URL: ${{ inputs.touch_fw_url }}
         run: |
           set -e
 
@@ -249,8 +259,22 @@ jobs:
 
           # Firmware: *.bin is gitignored, so files like novatek_ts_fw.bin never reach the repo.
           # Anything you place in firmware/ of the workflow repo is copied in here.
+          mkdir -p firmware
           if [ -d "$GITHUB_WORKSPACE/firmware" ]; then
             cp -v "$GITHUB_WORKSPACE"/firmware/* firmware/ || true
+          fi
+
+          # Touch firmware by URL (raw file, not a github.com/.../blob/ page)
+          if [ -n "$TOUCH_FW_URL" ]; then
+            FWNAME=$(basename "${TOUCH_FW_URL%%\?*}")
+            curl -fsSL --retry 3 "$TOUCH_FW_URL" -o "firmware/$FWNAME" \
+              || { echo "::error::Touch firmware download failed: $TOUCH_FW_URL"; exit 1; }
+            SZ=$(stat -c%s "firmware/$FWNAME")
+            if [ "$SZ" -lt 1024 ] || head -c1 "firmware/$FWNAME" | grep -q '<'; then
+              echo "::error::firmware/$FWNAME looks like an HTML page or is too small ($SZ bytes). Use the raw file URL."
+              exit 1
+            fi
+            echo "Touch firmware: firmware/$FWNAME, $SZ bytes, sha256 $(sha256sum "firmware/$FWNAME" | cut -d' ' -f1)"
           fi
 
       - name: Apply BPF patches (optional, patches/bpf/*.patch)
@@ -377,12 +401,67 @@ jobs:
           echo "" >> "$GITHUB_STEP_SUMMARY"
           echo "Anything MISSING: drop a .patch into patches/bpf/ (applied automatically) or use the patch_urls input." >> "$GITHUB_STEP_SUMMARY"
 
+      - name: Touch driver audit (report only)
+        working-directory: kernel
+        run: |
+          S=drivers/input/touchscreen/nt36xxx_spi.c
+          {
+            echo "### Touch audit (Novatek NT36xxx no-flash, SPI4)"
+            echo "| Check | Status |"
+            echo "|---|---|"
+          } >> "$GITHUB_STEP_SUMMARY"
+          row() { echo "$1: $2"; echo "| $1 | $2 |" >> "$GITHUB_STEP_SUMMARY"; }
+
+          if [ -f "$S" ]; then
+            row "driver source" "present"
+          else
+            row "driver source" "MISSING, touch cannot work with this commit"
+          fi
+
+          echo "Makefile lines mentioning nt36xxx:"
+          grep -n 'nt36xxx' drivers/input/touchscreen/Makefile || echo "(none)"
+          if grep -q 'nt36xxx' drivers/input/touchscreen/Makefile 2>/dev/null; then
+            row "Makefile hook" "present"
+          else
+            row "Makefile hook" "not found (driver may not get compiled)"
+          fi
+
+          echo "Firmware file names the driver refers to:"
+          if [ -f "$S" ]; then
+            grep -noE '"[A-Za-z0-9_./-]+\.bin"' "$S" | sort -u || true
+          fi
+
+          echo "Touch firmware files available in firmware/:"
+          if ls firmware 2>/dev/null | grep -iE 'novatek|nt36|nvt|_ts_|touch'; then
+            row "firmware in firmware/" "present"
+          else
+            row "firmware in firmware/" "none"
+          fi
+
       - name: Configure kernel
         working-directory: kernel
         env:
           BPF: ${{ inputs.enable_bpf }}
+          STRICT_TOUCH: ${{ inputs.strict_touch }}
         run: |
           source "$KMAKE_ENV"
+
+          touch_help() {
+          cat >> "$GITHUB_STEP_SUMMARY" <<'MSG'
+          ### Touch firmware is missing
+          The NT36672C is a no-flash touch IC, so the kernel has to upload its firmware.
+          A build without it can boot fine and still have a dead touchscreen.
+
+          Pull the file from the phone (root adb):
+          ```
+          adb shell su -c "find /vendor /odm /system /system_ext /product -iname '*nt36*' -o -iname '*novatek*'"
+          adb shell su -c "cat /vendor/firmware/novatek_ts_fw.bin" > novatek_ts_fw.bin
+          ```
+          Then either put the file into firmware/ of this workflow repo,
+          or pass its raw URL in the touch_fw_url input,
+          or untick strict_touch to build anyway.
+          MSG
+          }
 
           # CI-only tweaks. Do NOT force LTO_NONE: the X6815C config uses ThinLTO + CFI
           # (CFI depends on LTO_CLANG) and the stock vendor modules expect that ABI.
@@ -399,20 +478,34 @@ jobs:
           kmake "$DEFCONFIG"
 
           # Built-in firmware that is not in the tree breaks the build
-          # ("No rule to make target firmware/novatek_ts_fw.bin"). Drop missing files from
-          # CONFIG_EXTRA_FIRMWARE. The touch driver then loads it at runtime
-          # (it only needs it if the bootloader did not preload the IC).
+          # ("No rule to make target firmware/novatek_ts_fw.bin"), so missing files are
+          # dropped from CONFIG_EXTRA_FIRMWARE. For the touch IC that is NOT harmless:
+          # with strict_touch on, the build stops here instead of shipping a dead touchscreen.
           FWDIR=$(sed -n 's/^CONFIG_EXTRA_FIRMWARE_DIR="\(.*\)"/\1/p' out/.config)
           FWLIST=$(sed -n 's/^CONFIG_EXTRA_FIRMWARE="\(.*\)"/\1/p' out/.config)
           KEEP=""
+          MISSING=""
           for f in $FWLIST; do
             if [ -f "${FWDIR:-firmware}/$f" ]; then
               KEEP="$KEEP $f"
             else
-              echo "::warning::Built-in firmware '$f' is missing from ${FWDIR:-firmware}/, removing it from CONFIG_EXTRA_FIRMWARE (add it to firmware/ in the workflow repo to embed it)"
+              MISSING="$MISSING $f"
+              echo "::warning::Built-in firmware '$f' is missing from ${FWDIR:-firmware}/, removing it from CONFIG_EXTRA_FIRMWARE (add it to firmware/ in the workflow repo or use touch_fw_url to embed it)"
             fi
           done
           KEEP="${KEEP# }"
+
+          TOUCH_FW_MISSING=$(for f in $MISSING; do echo "$f"; done | grep -iE 'novatek|nt36|nvt|_ts_|touch' || true)
+          if [ -n "$TOUCH_FW_MISSING" ]; then
+            if [ "$STRICT_TOUCH" = "true" ]; then
+              echo "::error::Touch firmware missing: $TOUCH_FW_MISSING (see the job summary for how to get it, or disable strict_touch)"
+              touch_help
+              exit 1
+            else
+              echo "::warning::Touch firmware missing ($TOUCH_FW_MISSING), building anyway: touch will only work if the bootloader preloads the IC or the driver finds the file at runtime"
+            fi
+          fi
+
           : > fw.config
           [ "$KEEP" != "$FWLIST" ] && echo "CONFIG_EXTRA_FIRMWARE=\"$KEEP\"" > fw.config
 
@@ -441,6 +534,18 @@ jobs:
               FAIL=1
             fi
           done
+
+          # Touch driver must be enabled, otherwise no input device is ever registered
+          if grep -q '^CONFIG_TOUCHSCREEN_MTK_NT36xxx_NOFLASH_COMMON=y' out/.config; then
+            echo "- OK: CONFIG_TOUCHSCREEN_MTK_NT36xxx_NOFLASH_COMMON" >> "$GITHUB_STEP_SUMMARY"
+          elif [ "$STRICT_TOUCH" = "true" ]; then
+            echo "::error::CONFIG_TOUCHSCREEN_MTK_NT36xxx_NOFLASH_COMMON is not =y, the touchscreen would be dead"
+            grep -E 'NT36xxx|NT36XXX' out/.config || echo "  no NT36xxx symbol in .config at all"
+            echo "- MISSING: CONFIG_TOUCHSCREEN_MTK_NT36xxx_NOFLASH_COMMON" >> "$GITHUB_STEP_SUMMARY"
+            FAIL=1
+          else
+            echo "::warning::CONFIG_TOUCHSCREEN_MTK_NT36xxx_NOFLASH_COMMON is not =y"
+          fi
 
           if [ "$BPF" = "true" ]; then
             echo "#### BPF + Android runtime" >> "$GITHUB_STEP_SUMMARY"
@@ -496,6 +601,37 @@ jobs:
         with:
           path: ~/.ccache
           key: ccache-x6815c-${{ github.run_id }}
+
+      - name: Verify touch is in the build
+        working-directory: kernel
+        env:
+          STRICT_TOUCH: ${{ inputs.strict_touch }}
+        run: |
+          {
+            echo "### Touch build check"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          TOBJ=$(find out -name 'nt36xxx*.o' 2>/dev/null | head -n3)
+          if [ -n "$TOBJ" ]; then
+            echo "Touch driver objects:"; echo "$TOBJ"
+            echo "- OK: touch driver compiled" >> "$GITHUB_STEP_SUMMARY"
+          elif [ "$STRICT_TOUCH" = "true" ]; then
+            echo "::error::No nt36xxx object was built, so the kernel has no touch driver"
+            echo "- MISSING: touch driver was not compiled" >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          else
+            echo "::warning::No nt36xxx object was built"
+          fi
+
+          # Is the firmware blob embedded in vmlinux? (report only)
+          EMB=$(llvm-nm out/vmlinux 2>/dev/null | grep -iE '_fw_.*(novatek|nt36|nvt|_ts_)' | head -n5 || true)
+          if [ -n "$EMB" ]; then
+            echo "Embedded touch firmware symbols:"; echo "$EMB"
+            echo "- OK: touch firmware embedded in vmlinux" >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "::warning::No embedded touch firmware symbol found in vmlinux (the driver must load it at runtime)"
+            echo "- note: no embedded touch firmware in vmlinux" >> "$GITHUB_STEP_SUMMARY"
+          fi
 
       - name: Collect outputs
         working-directory: kernel
