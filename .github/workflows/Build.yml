@@ -1,3 +1,4 @@
+
 name: Build X6815C Kernel (BPF)
 
 on:
@@ -16,63 +17,39 @@ on:
         required: false
         default: ""
       toolchain:
-        description: "Clang toolchain (aosp = r383902 / Clang 11.0.1 like the stock kernel; proton is a fallback and may break module ABI)"
+        description: "Clang toolchain"
         type: choice
         options:
           - aosp
           - proton
         default: aosp
       build_variant:
-        description: "TARGET_BUILD_VARIANT for the MediaTek makefiles (user = same as the stock/repo boot cmdline buildvariant=user)"
+        description: "TARGET_BUILD_VARIANT"
         type: choice
         options:
           - user
           - userdebug
         default: user
       enable_bpf:
-        description: "Enable BPF + Android runtime configs: PSI, EROFS, FUSE (build fails early if they do not stick)"
+        description: "Enable BPF + Android runtime configs: PSI, EROFS, FUSE"
         type: boolean
         default: true
       include_dtb:
-        description: "Replace the zip's dtb with the one built from source (off = keep the dtb shipped in the repo's AnyKernel3)"
+        description: "Replace the zip's dtb with the one built from source"
         type: boolean
         default: false
       include_modules:
-        description: "Ship built .ko files in the zip (experimental, off = keep stock vendor modules)"
+        description: "Ship built .ko files in the zip"
         type: boolean
         default: false
       strict_touch:
-        description: "Fail the build if the touch driver or its firmware is not in the kernel (off = build anyway, only warn)"
+        description: "Fail the build if touch driver or firmware is missing"
         type: boolean
         default: false
-      touch_fw_url:
-        description: "Touch IC firmware, raw file URL (e.g. novatek_ts_fw.bin pulled from the stock vendor). Blank = use firmware/ of the workflow repo"
-        required: false
-        default: ""
       touch_force_fw:
-        description: "Touch fix: always reset the touch IC and stream its firmware at probe (the stock-style preload is not happening on this phone)"
+        description: "Always reset touch IC and stream firmware at probe"
         type: boolean
         default: true
-      touch_donor_repo:
-        description: "Optional donor kernel repo to take a touch driver from: URL, then optional branch (space separated). Blank = off. With paths blank it only reports what the donor has (discovery)"
-        required: false
-        default: ""
-      touch_donor_paths:
-        description: "Paths to copy from the donor over this tree, space separated (e.g. drivers/input/touchscreen/nt36xxx_spi.c). Only drivers/, include/, arch/arm64/boot/dts/ allowed. Blank = discovery only"
-        required: false
-        default: ""
-      touch_donor_config:
-        description: "Extra kernel configs for the donor driver, space separated (e.g. CONFIG_TOUCHSCREEN_FOO=y)"
-        required: false
-        default: ""
-      patch_urls:
-        description: "Extra patches: raw .patch/.diff URLs, space or newline separated (applied in order, build fails if one does not apply)"
-        required: false
-        default: ""
-      cherry_picks:
-        description: "Commit SHAs to cherry-pick from AOSP kernel/common android-4.19-stable, space separated (build fails if one does not apply)"
-        required: false
-        default: ""
       release:
         description: "Publish a GitHub Release"
         type: boolean
@@ -89,11 +66,14 @@ env:
   CCACHE_DIR: /home/runner/.ccache
   CCACHE_COMPRESS: "1"
   CCACHE_MAXSIZE: 5G
-  # Required by Android netd / eBPF on a 4.19 kernel
+
+  # Android netd / eBPF
   BPF_REQUIRED: "BPF BPF_SYSCALL BPF_JIT BPF_JIT_ALWAYS_ON CGROUP_BPF SOCK_CGROUP_DATA NET_CLS_BPF NET_ACT_BPF NET_CLS_ACT NET_SCH_INGRESS NETFILTER_XT_MATCH_BPF BPF_EVENTS BPF_STREAM_PARSER"
-  # Android runtime: PSI for lmkd (A14-A16), EROFS for ColorOS 16 system/product/vendor, FUSE for storage
+
+  # Android runtime
   ANDROID_REQUIRED: "PSI EROFS_FS FUSE_FS"
-  # EROFS sub-features (xattr/ACL/security labels/compression); STAGING is needed when EROFS lives in drivers/staging (4.19)
+
+  # EROFS optional features
   ANDROID_OPTIONAL: "STAGING EROFS_FS_XATTR EROFS_FS_POSIX_ACL EROFS_FS_SECURITY EROFS_FS_ZIP"
 
 jobs:
@@ -122,7 +102,6 @@ jobs:
             device-tree-compiler binutils-aarch64-linux-gnu \
             binutils-arm-linux-gnueabi gcc-aarch64-linux-gnu \
             gcc-arm-linux-gnueabi
-          # Old prebuilt AOSP clang may want these; not present on every image
           sudo apt-get install -y --no-install-recommends libtinfo5 libncurses5 || true
 
       - name: Clone kernel source
@@ -137,7 +116,7 @@ jobs:
           fi
           git -C kernel log -1 --oneline
 
-      - name: Kernel repo structure audit (report only)
+      - name: Kernel repo structure audit
         working-directory: kernel
         run: |
           {
@@ -145,7 +124,11 @@ jobs:
             echo "| Item | Status |"
             echo "|---|---|"
           } >> "$GITHUB_STEP_SUMMARY"
-          row() { echo "$1: $2"; echo "| $1 | $2 |" >> "$GITHUB_STEP_SUMMARY"; }
+
+          row() {
+            echo "$1: $2"
+            echo "| $1 | $2 |" >> "$GITHUB_STEP_SUMMARY"
+          }
 
           for d in x6815c-port x6815c-port/scripts x6815c-port/patches x6815c-port/configs patches AnyKernel3 firmware; do
             if [ -d "$d" ]; then
@@ -155,52 +138,61 @@ jobs:
               row "$d/" "absent"
             fi
           done
-          [ -f x6815c-port/scripts/build-and-validate.sh ] && row "repo's own pipeline script" "present (not used here: this workflow ships an AnyKernel3 zip instead of its boot.img)" || true
+
+          [ -f x6815c-port/scripts/build-and-validate.sh ] && \
+            row "repo's own pipeline script" "present (not used)" || true
 
           if [ -f AnyKernel3/dtb ]; then
             SHA=$(sha256sum AnyKernel3/dtb | cut -d' ' -f1)
             case "$SHA" in
-              bfb04653*) row "AnyKernel3/dtb" "matches the stock mt6877.dtb (bfb04653...)";;
-              *)         row "AnyKernel3/dtb" "sha256 ${SHA:0:12}... (not the stock bfb04653 dtb, repo's own unified dtb?)";;
+              bfb04653*) row "AnyKernel3/dtb" "matches stock mt6877.dtb";;
+              *) row "AnyKernel3/dtb" "sha256 ${SHA:0:12}...";;
             esac
           else
-            row "AnyKernel3/dtb" "absent (the zip will keep the device's current dtb)"
+            row "AnyKernel3/dtb" "absent"
           fi
 
-      - name: Touch driver dump (report only, so exact patches can be written)
+      - name: Touch driver dump
         working-directory: kernel
         run: |
           S=drivers/input/touchscreen/nt36xxx_spi.c
           OUT="$GITHUB_WORKSPACE/touch-debug"
           mkdir -p "$OUT"
+
           if [ ! -f "$S" ]; then
-            echo "No $S in this source, nothing to dump."
+            echo "No $S in this source."
             exit 0
           fi
+
           cp "$S" "$OUT/"
 
-          # Device tree sources that mention the touch IC
-          grep -rIl --include='*.dts*' -iE 'nt36|novatek|nvt' arch/arm64/boot/dts 2>/dev/null | head -n 6 > "$OUT/dts-files.txt" || true
-          while read -r f; do [ -n "$f" ] && cp "$f" "$OUT/$(basename "$f")"; done < "$OUT/dts-files.txt"
+          grep -rIl --include='*.dts*' -iE 'nt36|novatek|nvt' \
+            arch/arm64/boot/dts 2>/dev/null | head -n 6 > "$OUT/dts-files.txt" || true
 
-          show() {   # $1 regex, $2 lines before, $3 lines after
+          while read -r f; do
+            [ -n "$f" ] && cp "$f" "$OUT/$(basename "$f")"
+          done < "$OUT/dts-files.txt"
+
+          show() {
             grep -nE "$1" "$S" | cut -d: -f1 | head -n 3 | while read -r n; do
-              a=$((n-$2)); [ "$a" -lt 1 ] && a=1
-              echo "--- $S:$a-$((n+$3))  [match: $1]"
+              a=$((n-$2))
+              [ "$a" -lt 1 ] && a=1
+              echo "--- $S:$a-$((n+$3))"
               sed -n "${a},$((n+$3))p" "$S"
             done
           }
 
           {
-            echo "### Touch driver excerpts ($S, $(wc -l < "$S") lines)"
+            echo "### Touch driver excerpts"
             echo '```c'
-            show 'request_firmware'                              6 45
-            show 'static int .*probe'                            2 70
-            show 'static .*(reset|rst)[a-z_]*\('                 2 40
-            show 'spi_setup|max_speed_hz|spi->mode'              6 12
+            show 'request_firmware' 6 45
+            show 'static int .*probe' 2 70
+            show 'static .*(reset|rst)[a-z_]*\(' 2 40
+            show 'spi_setup|max_speed_hz|spi->mode' 6 12
             show 'EPROBE_DEFER|regulator_get|gpio_request|devm_gpio' 4 14
             show 'bootloader|boot_update|fw_update|Download_Firmware' 2 40
             echo '```'
+
             echo "### Touch device-tree node"
             echo '```dts'
             while read -r f; do
@@ -210,7 +202,6 @@ jobs:
             done < "$OUT/dts-files.txt"
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
-          echo "Dumped $(wc -l < "$S")-line driver and $(wc -l < "$OUT/dts-files.txt") dts file(s) to touch-debug/"
 
       - name: Resolve defconfig
         working-directory: kernel
@@ -224,11 +215,13 @@ jobs:
           [ -z "$DC" ] && [ -f arch/arm64/configs/X6815C_defconfig ] && DC=X6815C_defconfig
           [ -z "$DC" ] && DC=$(ls arch/arm64/configs | grep -iE 'x6815c' | head -n1 || true)
           [ -z "$DC" ] && DC=$(ls arch/arm64/configs | grep -iE '6877.*_defconfig$' | grep -v debug | head -n1 || true)
+
           if [ -z "$DC" ] || [ ! -f "arch/arm64/configs/$DC" ]; then
-            echo "::error::Defconfig not found. Set the 'defconfig' input."
+            echo "::error::Defconfig not found. Set the defconfig input."
             ls arch/arm64/configs/
             exit 1
           fi
+
           echo "DEFCONFIG=$DC" >> "$GITHUB_ENV"
           echo "Using defconfig: $DC"
 
@@ -238,14 +231,18 @@ jobs:
         run: |
           set -o pipefail
           OK=0
+
           if [ "$TOOLCHAIN" = "aosp" ]; then
-            # The stock X6815C kernel was built with AOSP clang r383902 (11.0.1).
             BASE="https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/heads"
+
             for REF in android11-release android11-qpr3-release android11-qpr2-release \
                        android11-qpr1-release master-kernel-build-2021; do
-              rm -rf "$HOME/clang"; mkdir -p "$HOME/clang"
+              rm -rf "$HOME/clang"
+              mkdir -p "$HOME/clang"
               echo "Trying $REF ..."
-              if curl -fsSL --retry 3 --max-time 900 "$BASE/$REF/clang-r383902.tar.gz" -o /tmp/clang.tgz \
+
+              if curl -fsSL --retry 3 --max-time 900 \
+                 "$BASE/$REF/clang-r383902.tar.gz" -o /tmp/clang.tgz \
                  && tar -xzf /tmp/clang.tgz -C "$HOME/clang" \
                  && [ -x "$HOME/clang/bin/clang" ] \
                  && "$HOME/clang/bin/clang" --version | head -n1 | grep -q '11\.0\.1'; then
@@ -254,29 +251,29 @@ jobs:
                 break
               fi
             done
+
             rm -f /tmp/clang.tgz
+
             if [ "$OK" -eq 0 ]; then
-              echo "::warning::AOSP clang r383902 could not be downloaded, falling back to Proton-Clang (not the stock compiler; vendor module ABI may differ)"
+              echo "::warning::AOSP clang unavailable, falling back to Proton-Clang"
               rm -rf "$HOME/clang"
             fi
           fi
+
           if [ "$OK" -eq 0 ]; then
             git clone --depth=1 https://github.com/kdrag0n/proton-clang "$HOME/clang"
           fi
+
           echo "$HOME/clang/bin" >> "$GITHUB_PATH"
           "$HOME/clang/bin/clang" --version | head -n1
           "$HOME/clang/bin/ld.lld" --version | head -n1
 
       - name: Set up ccache and make wrapper
         run: |
-          # ccache masquerade: a 'clang' symlink to ccache placed ahead of the real clang
           mkdir -p "$HOME/ccache-bin"
           ln -sf "$(command -v ccache)" "$HOME/ccache-bin/clang"
           echo "$HOME/ccache-bin" >> "$GITHUB_PATH"
 
-          # One shared make wrapper so configure, build and every later step
-          # use identical variables. This old MediaTek tree assigns CC internally
-          # and its connectivity modules need these variables on the command line.
           cat > "$RUNNER_TEMP/kmake.sh" <<'EOF'
           kmake() {
             make O=out ARCH=arm64 SUBARCH=arm64 \
@@ -295,6 +292,7 @@ jobs:
               "$@"
           }
           EOF
+
           echo "KMAKE_ENV=$RUNNER_TEMP/kmake.sh" >> "$GITHUB_ENV"
           bash -n "$RUNNER_TEMP/kmake.sh"
 
@@ -306,142 +304,70 @@ jobs:
           key: ccache-x6815c-${{ github.run_id }}
           restore-keys: ccache-x6815c-
 
-      - name: Touch driver donor (discover or graft from another kernel repo)
-        if: ${{ inputs.touch_donor_repo != '' }}
-        working-directory: kernel
-        env:
-          DONOR: ${{ inputs.touch_donor_repo }}
-          DPATHS: ${{ inputs.touch_donor_paths }}
-        run: |
-          set -e
-          read -r DREPO DBRANCH <<< "$DONOR"
-          D="$RUNNER_TEMP/donor"
-          rm -rf "$D"
-          if [ -n "$DBRANCH" ]; then
-            git clone --depth=1 -b "$DBRANCH" "$DREPO" "$D"
-          else
-            git clone --depth=1 "$DREPO" "$D"
-          fi
-          git -C "$D" log -1 --oneline
-
-          {
-            echo "### Touch donor: $DREPO $DBRANCH"
-            echo "Novatek-looking files in the donor:"
-            echo '```'
-            (cd "$D" && find drivers arch/arm64/boot/dts -type f \( -iname '*nt36*' -o -iname '*nvt*' -o -iname '*novatek*' \) 2>/dev/null | head -n 60) || true
-            echo '```'
-            echo "Bus type of the touch drivers (SPI / I2C):"
-            echo '```'
-            (cd "$D" && grep -rlE 'spi_driver|module_spi_driver' drivers/input/touchscreen 2>/dev/null | grep -iE 'nt36|nvt|novatek' | head -n 20 | sed 's/^/SPI  /') || true
-            (cd "$D" && grep -rlE 'i2c_driver|module_i2c_driver' drivers/input/touchscreen 2>/dev/null | grep -iE 'nt36|nvt|novatek' | head -n 20 | sed 's/^/I2C  /') || true
-            echo '```'
-            echo "Kconfig symbols and DT compatibles:"
-            echo '```'
-            grep -rhE '^config .*(NT36|NVT|NOVATEK)' --include=Kconfig "$D/drivers" 2>/dev/null | sort -u | head -n 30 || true
-            grep -rhoE 'compatible = "[^"]*(nt36|nvt|novatek)[^"]*"' "$D/arch/arm64/boot/dts" "$D/drivers/input/touchscreen" 2>/dev/null | sort -u | head -n 20 || true
-            echo '```'
-          } >> "$GITHUB_STEP_SUMMARY"
-
-          if [ -z "$DPATHS" ]; then
-            echo "touch_donor_paths is empty: discovery only, nothing was copied."
-            exit 0
-          fi
-
-          for rel in $DPATHS; do
-            case "$rel" in
-              drivers/*|include/*|arch/arm64/boot/dts/*) ;;
-              *) echo "::error::Refusing path '$rel' (allowed: drivers/, include/, arch/arm64/boot/dts/)"; exit 1;;
-            esac
-            case "$rel" in *..*) echo "::error::Refusing path '$rel'"; exit 1;; esac
-            if [ ! -e "$D/$rel" ]; then
-              echo "::error::Donor has no $rel"
-              exit 1
-            fi
-            mkdir -p "$(dirname "$rel")"
-            rm -rf "./$rel"
-            cp -a "$D/$rel" "./$rel"
-            echo "Grafted: $rel"
-            echo "- grafted from donor: \`$rel\`" >> "$GITHUB_STEP_SUMMARY"
-          done
-
       - name: Fix known source issues (Kconfig, Makefiles, firmware)
         working-directory: kernel
-        env:
-          TOUCH_FW_URL: ${{ inputs.touch_fw_url }}
         run: |
           set -e
 
-          # set_type FILE SYMBOL TYPE: change the type keyword of "config SYMBOL"
-          # so a duplicate definition matches the one Kconfig already uses
-          # (silences "ignoring type redefinition" with no behaviour change).
           set_type() {
-            [ -f "$1" ] || { echo "skip (missing): $1"; return 0; }
+            [ -f "$1" ] || {
+              echo "skip (missing): $1"
+              return 0
+            }
+
             awk -v sym="$2" -v ty="$3" '
               $0 ~ "^config[ \t]+" sym "[ \t]*$" { hit=1; print; next }
               hit && /^[ \t]+(bool|tristate)[ \t]*"/ { sub(/(bool|tristate)/, ty); hit=0 }
               /^(config|menuconfig|menu|endmenu|if|endif|choice|endchoice|source)/ { hit=0 }
               { print }' "$1" > "$1.new" && mv "$1.new" "$1"
+
             echo "Kconfig: $2 -> $3 in $1"
           }
 
-          # Goodix Kconfig has CRLF line endings ("ignoring unsupported character")
           F=drivers/input/touchscreen/goodix_9916r/Kconfig
-          [ -f "$F" ] && sed -i 's/\r$//' "$F" && echo "Kconfig: stripped CRLF in $F"
+          [ -f "$F" ] && sed -i 's/\r$//' "$F"
 
-          # Unterminated quote ("multi-line strings not supported")
           F=drivers/input/misc/Kconfig
           [ -f "$F" ] && sed -i 's|^source "drivers/input/misc/aw8697_haptic/Kconfig$|source "drivers/input/misc/aw8697_haptic/Kconfig"|' "$F"
 
-          # Duplicate symbols defined with different types
-          set_type drivers/misc/mediatek/base/power/Kconfig        MTK_QOS_FRAMEWORK tristate
-          set_type drivers/power/supply/mediatek/charger/Kconfig   CHARGER_BQ25890   tristate
-          set_type drivers/soc/mediatek/Kconfig                    MTK_CMDQ          bool
+          set_type drivers/misc/mediatek/base/power/Kconfig MTK_QOS_FRAMEWORK tristate
+          set_type drivers/power/supply/mediatek/charger/Kconfig CHARGER_BQ25890 tristate
+          set_type drivers/soc/mediatek/Kconfig MTK_CMDQ bool
 
-          # "defined with blank help text"
           F=sound/soc/codecs/aw882xx/Kconfig
           if [ -f "$F" ] && [ "$(grep -v '^[[:space:]]*$' "$F" | tail -n1 | tr -d '[:space:]')" = "help" ]; then
             printf '\t  Say Y or M here to support Awinic AW882XX smart PA amplifiers.\n' >> "$F"
-            echo "Kconfig: added help text to $F"
           fi
 
-          # Makefile typos ("extraneous text after else/ifeq")
           F=drivers/misc/mediatek/base/power/qos/Makefile
           [ -f "$F" ] && sed -i 's/else ifeq(\$(/else ifeq ($(/' "$F"
+
           F=drivers/misc/mediatek/base/power/upower_v2/Makefile
           [ -f "$F" ] && sed -i 's/^ifeq (\$(CONFIG_MACH_MT6768),y))[[:space:]]*$/ifeq ($(CONFIG_MACH_MT6768),y)/' "$F"
 
-          # KernelSU is vendored (not a submodule): the default version is fine, so make it an info line
           F=drivers/kernelsu/Makefile
           [ -f "$F" ] && sed -i 's/^\$(warning "KSU_GIT_VERSION/$(info "KSU_GIT_VERSION/' "$F"
 
-          # Firmware: *.bin is gitignored, so files like novatek_ts_fw.bin never reach the repo.
-          # Anything you place in firmware/ of the workflow repo is copied in here.
+          # Copy firmware from workflow repository
           mkdir -p firmware
+
           if [ -d "$GITHUB_WORKSPACE/firmware" ]; then
             cp -v "$GITHUB_WORKSPACE"/firmware/* firmware/ || true
           fi
 
-          # Touch firmware by URL (raw file, not a github.com/.../blob/ page)
-          if [ -n "$TOUCH_FW_URL" ]; then
-            FWNAME=$(basename "${TOUCH_FW_URL%%\?*}")
-            curl -fsSL --retry 3 "$TOUCH_FW_URL" -o "firmware/$FWNAME" \
-              || { echo "::error::Touch firmware download failed: $TOUCH_FW_URL"; exit 1; }
-            SZ=$(stat -c%s "firmware/$FWNAME")
-            if [ "$SZ" -lt 1024 ] || head -c1 "firmware/$FWNAME" | grep -q '<'; then
-              echo "::error::firmware/$FWNAME looks like an HTML page or is too small ($SZ bytes). Use the raw file URL."
-              exit 1
-            fi
-            echo "Touch firmware: firmware/$FWNAME, $SZ bytes, sha256 $(sha256sum "firmware/$FWNAME" | cut -d' ' -f1)"
-          fi
+          echo "Available firmware files:"
+          ls -lh firmware/ || true
 
-      - name: Apply port patches (x6815c-port/patches, skipped if already in source)
+      - name: Apply port patches
         working-directory: kernel
         run: |
           shopt -s nullglob
           FOUND=0
+
           for dir in x6815c-port/patches patches; do
             for p in "$dir"/*.patch; do
               FOUND=1
+
               if git apply --reverse --check "$p" 2>/dev/null; then
                 echo "Already in source: $p"
               elif git apply --check "$p" 2>/dev/null; then
@@ -452,7 +378,8 @@ jobs:
               fi
             done
           done
-          [ "$FOUND" -eq 1 ] || echo "No port patches found (x6815c-port/patches or patches)."
+
+          [ "$FOUND" -eq 1 ] || echo "No port patches found."
 
       - name: Touch fix (always reset IC and stream firmware at probe)
         if: ${{ inputs.touch_force_fw }}
@@ -462,17 +389,20 @@ jobs:
             echo "No nt36xxx_spi.c in this tree, skipping the touch fix."
             exit 0
           fi
+
           python3 - <<'PY'
           import sys
+
           p = "drivers/input/touchscreen/nt36xxx_spi.c"
           s = open(p).read()
+
           if "force_fw_load" in s:
               print("touch fix already present, skipping")
               sys.exit(0)
 
           edits = [
-           # 1) module parameter
-           ("#define NVT_DEFAULT_IRQ_GPIO    14\n",
+           (
+            "#define NVT_DEFAULT_IRQ_GPIO    14\n",
             "#define NVT_DEFAULT_IRQ_GPIO    14\n"
             "\n"
             "/*\n"
@@ -482,40 +412,51 @@ jobs:
             " */\n"
             "static bool force_fw_load = true;\n"
             "module_param(force_fw_load, bool, 0644);\n"
-            "MODULE_PARM_DESC(force_fw_load, \"Always reset the IC and stream firmware at probe\");\n"),
-           # 2) do not trust the chip id as proof that firmware is running
-           ("\tret = nvt_check_chip_id(ts);\n\tif (ret == 0) {\n",
-            "\tret = nvt_check_chip_id(ts);\n\tif (ret == 0 && !force_fw_load) {\n"),
-           ("\t\tdev_warn(&spi->dev, \"Touch IC not identified (ret=%d); performing hw reset and firmware reload\\n\", ret);\n",
+            "MODULE_PARM_DESC(force_fw_load, \"Always reset the IC and stream firmware at probe\");\n"
+           ),
+           (
+            "\tret = nvt_check_chip_id(ts);\n\tif (ret == 0) {\n",
+            "\tret = nvt_check_chip_id(ts);\n\tif (ret == 0 && !force_fw_load) {\n"
+           ),
+           (
+            "\t\tdev_warn(&spi->dev, \"Touch IC not identified (ret=%d); performing hw reset and firmware reload\\n\", ret);\n",
             "\t\tif (ret == 0)\n"
             "\t\t\tdev_info(&spi->dev, \"Chip id readable; forcing hw reset and firmware load (force_fw_load=1)\\n\");\n"
             "\t\telse\n"
-            "\t\t\tdev_warn(&spi->dev, \"Touch IC not identified (ret=%d); performing hw reset and firmware reload\\n\", ret);\n"),
-           # 3) show the first bytes of a bad packet
-           ("\t\t\t\"checksum error: sum=0x%02x, csum=0x%02x, expected=0x%02x\\n\",\n\t\t\tsum & 0xff, (-sum) & 0xff, buf[65]);\n",
-            "\t\t\t\"checksum error: sum=0x%02x, csum=0x%02x, expected=0x%02x, buf[1..8]=%8ph\\n\",\n\t\t\tsum & 0xff, (-sum) & 0xff, buf[65], buf + 1);\n"),
+            "\t\t\tdev_warn(&spi->dev, \"Touch IC not identified (ret=%d); performing hw reset and firmware reload\\n\", ret);\n"
+           ),
+           (
+            "\t\t\t\"checksum error: sum=0x%02x, csum=0x%02x, expected=0x%02x\\n\",\n\t\t\tsum & 0xff, (-sum) & 0xff, buf[65]);\n",
+            "\t\t\t\"checksum error: sum=0x%02x, csum=0x%02x, expected=0x%02x, buf[1..8]=%8ph\\n\",\n\t\t\tsum & 0xff, (-sum) & 0xff, buf[65], buf + 1);\n"
+           ),
           ]
+
           for i, (old, new) in enumerate(edits, 1):
               if s.count(old) != 1:
                   print("::warning::touch fix: pattern %d not found exactly once (driver changed?), nothing patched" % i)
                   sys.exit(0)
+
               s = s.replace(old, new)
+
           open(p, "w").write(s)
           print("touch fix applied: force_fw_load + checksum debug")
           PY
+
           if grep -q 'force_fw_load' drivers/input/touchscreen/nt36xxx_spi.c; then
             echo "- touch fix active: force_fw_load" >> "$GITHUB_STEP_SUMMARY"
           fi
 
-      - name: Apply touch patches (patches/touch/*.patch of the workflow repo)
+      - name: Apply touch patches
         working-directory: kernel
         run: |
           shopt -s nullglob
           PATCHES=("$GITHUB_WORKSPACE"/patches/touch/*.patch)
+
           if [ ${#PATCHES[@]} -eq 0 ]; then
             echo "No patches in patches/touch/."
             exit 0
           fi
+
           for p in "${PATCHES[@]}"; do
             if git apply --reverse --check "$p" 2>/dev/null; then
               echo "Already in source: $(basename "$p")"
@@ -530,17 +471,19 @@ jobs:
             fi
           done
 
-      - name: Apply BPF patches (optional, patches/bpf/*.patch)
+      - name: Apply BPF patches
         if: ${{ inputs.enable_bpf }}
         working-directory: kernel
         run: |
           PATCH_DIR="$GITHUB_WORKSPACE/patches/bpf"
           shopt -s nullglob
           PATCHES=("$PATCH_DIR"/*.patch)
+
           if [ ${#PATCHES[@]} -eq 0 ]; then
             echo "No patches in patches/bpf/, relying on configs only."
             exit 0
           fi
+
           for p in "${PATCHES[@]}"; do
             if git apply --check "$p" 2>/dev/null; then
               git apply "$p"
@@ -550,133 +493,103 @@ jobs:
             fi
           done
 
-      - name: Apply extra patches (patch_urls / cherry_picks inputs)
-        if: ${{ inputs.patch_urls != '' || inputs.cherry_picks != '' }}
-        working-directory: kernel
-        env:
-          PATCH_URLS: ${{ inputs.patch_urls }}
-          CHERRY_PICKS: ${{ inputs.cherry_picks }}
-        run: |
-          set -e
-          git config user.name  "github-actions"
-          git config user.email "actions@users.noreply.github.com"
-
-          apply_one() {   # $1 = patch file, $2 = label
-            if git apply --check "$1" 2>/dev/null; then
-              git apply "$1"
-            elif git apply --3way "$1" 2>/dev/null; then
-              echo "(applied with 3-way merge)"
-            else
-              echo "::error::Patch does not apply: $2"
-              git apply --check "$1" || true
-              exit 1
-            fi
-            echo "Applied: $2"
-          }
-
-          mkdir -p "$RUNNER_TEMP/extra"
-          N=0
-          for url in $PATCH_URLS; do
-            N=$((N+1))
-            f="$RUNNER_TEMP/extra/$(printf '%03d' "$N").patch"
-            curl -fsSL --retry 3 "$url" -o "$f" || { echo "::error::Download failed: $url"; exit 1; }
-            apply_one "$f" "$url"
-          done
-
-          if [ -n "$CHERRY_PICKS" ]; then
-            git remote add aosp https://android.googlesource.com/kernel/common
-            for sha in $CHERRY_PICKS; do
-              # depth 2 so the commit's parent is available to build the diff
-              git fetch --depth=2 aosp "$sha" || { echo "::error::Cannot fetch $sha from AOSP kernel/common"; exit 1; }
-              N=$((N+1))
-              f="$RUNNER_TEMP/extra/$(printf '%03d' "$N")-$sha.patch"
-              git diff FETCH_HEAD~1 FETCH_HEAD > "$f"
-              [ -s "$f" ] || { echo "::error::Empty diff for $sha"; exit 1; }
-              apply_one "$f" "cherry-pick $sha ($(git log -1 --format=%s FETCH_HEAD))"
-            done
-          fi
-
-      - name: BPF source audit (report only, never fails the build)
+      - name: BPF source audit
         if: ${{ inputs.enable_bpf }}
         working-directory: kernel
         run: |
           H=include/uapi/linux/bpf.h
+
           {
             echo "### BPF source audit"
             echo "| Feature | Status |"
             echo "|---|---|"
           } >> "$GITHUB_STEP_SUMMARY"
 
-          chk() {   # $1 label, $2 file, $3 grep pattern
-            if [ -f "$2" ] && grep -q "$3" "$2"; then s="present"; else s="MISSING"; fi
+          chk() {
+            if [ -f "$2" ] && grep -q "$3" "$2"; then
+              s="present"
+            else
+              s="MISSING"
+            fi
+
             echo "$1: $s"
             echo "| $1 | $s |" >> "$GITHUB_STEP_SUMMARY"
           }
 
           KV=$(make -s kernelversion)
           echo "Kernel version: $KV"
+
           echo "| kernel version | $KV (Android 15 bpfloader wants 4.19.236+) |" >> "$GITHUB_STEP_SUMMARY"
+
           SUB=$(echo "$KV" | cut -d. -f3)
+
           if [ "$(echo "$KV" | cut -d. -f1-2)" = "4.19" ] && [ "${SUB:-0}" -lt 236 ]; then
             echo "::warning::Kernel is $KV, Android 15+ expects 4.19.236 or newer"
           fi
 
-          # ktime_get_boot_ns: Android's Connectivity/tethering eBPF programs use it
-          # (upstream 5.8, backported to Android Common Kernel 4.14+)
           for h in ktime_get_boot_ns skb_load_bytes_relative get_socket_cookie get_socket_uid skb_change_head get_current_cgroup_id; do
             chk "helper $h" "$H" "FN($h)"
           done
 
-          # Newer than 4.19 mainline: only needed for bpftrace / CO-RE style tools
           for h in probe_read_user probe_read_kernel probe_read_user_str probe_read_kernel_str send_signal ringbuf_output; do
             chk "helper $h (optional)" "$H" "FN($h)"
           done
 
-          chk "BTF support"        kernel/bpf/btf.c     "btf_parse"
-          chk "cgroup BPF"         kernel/bpf/cgroup.c  "__cgroup_bpf_run_filter_skb"
-          chk "xt_bpf match"       net/netfilter/xt_bpf.c "bpf_prog_create"
+          chk "BTF support" kernel/bpf/btf.c "btf_parse"
+          chk "cgroup BPF" kernel/bpf/cgroup.c "__cgroup_bpf_run_filter_skb"
+          chk "xt_bpf match" net/netfilter/xt_bpf.c "bpf_prog_create"
 
-          # Android runtime features
-          chk "PSI (lmkd)"         kernel/sched/psi.c   "psi_"
+          chk "PSI (lmkd)" kernel/sched/psi.c "psi_"
+
           if [ -d fs/erofs ]; then
             s="present (fs/erofs)"
           elif [ -d drivers/staging/erofs ]; then
             s="present (drivers/staging/erofs, needs CONFIG_STAGING)"
           else
-            s="MISSING (backport EROFS or EROFS_FS will fail the config check)"
+            s="MISSING"
           fi
+
           echo "EROFS: $s"
           echo "| EROFS | $s |" >> "$GITHUB_STEP_SUMMARY"
-          if [ -d fs/fuse ]; then s="present"; else s="MISSING"; fi
+
+          if [ -d fs/fuse ]; then
+            s="present"
+          else
+            s="MISSING"
+          fi
+
           echo "FUSE: $s"
           echo "| FUSE | $s |" >> "$GITHUB_STEP_SUMMARY"
 
-          echo "" >> "$GITHUB_STEP_SUMMARY"
-          echo "Anything MISSING: drop a .patch into patches/bpf/ (applied automatically) or use the patch_urls input." >> "$GITHUB_STEP_SUMMARY"
-
-      - name: Touch driver audit (report only)
+      - name: Touch driver audit
         working-directory: kernel
         run: |
           S=drivers/input/touchscreen/nt36xxx_spi.c
+
           {
             echo "### Touch audit (Novatek NT36xxx no-flash, SPI4)"
             echo "| Check | Status |"
             echo "|---|---|"
           } >> "$GITHUB_STEP_SUMMARY"
-          row() { echo "$1: $2"; echo "| $1 | $2 |" >> "$GITHUB_STEP_SUMMARY"; }
+
+          row() {
+            echo "$1: $2"
+            echo "| $1 | $2 |" >> "$GITHUB_STEP_SUMMARY"
+          }
 
           if [ -f "$S" ]; then
             row "driver source" "present"
           else
-            row "driver source" "MISSING, touch cannot work with this commit"
+            row "driver source" "MISSING"
           fi
 
           echo "Makefile lines mentioning nt36xxx:"
           grep -n 'nt36xxx' drivers/input/touchscreen/Makefile || echo "(none)"
+
           if grep -q 'nt36xxx' drivers/input/touchscreen/Makefile 2>/dev/null; then
             row "Makefile hook" "present"
           else
-            row "Makefile hook" "not found (driver may not get compiled)"
+            row "Makefile hook" "not found"
           fi
 
           echo "Firmware file names the driver refers to:"
@@ -696,73 +609,64 @@ jobs:
         env:
           BPF: ${{ inputs.enable_bpf }}
           STRICT_TOUCH: ${{ inputs.strict_touch }}
-          TOUCH_DONOR_CONFIG: ${{ inputs.touch_donor_config }}
         run: |
           source "$KMAKE_ENV"
 
           touch_help() {
-          cat >> "$GITHUB_STEP_SUMMARY" <<'MSG'
+            cat >> "$GITHUB_STEP_SUMMARY" <<'MSG'
           ### Touch firmware is missing
-          The NT36672C is a no-flash touch IC, so the kernel has to upload its firmware.
-          A build without it can boot fine and still have a dead touchscreen.
 
-          Pull the file from the phone (root adb):
-          ```
-          adb shell su -c "find /vendor /odm /system /system_ext /product -iname '*nt36*' -o -iname '*novatek*'"
-          adb shell su -c "cat /vendor/firmware/novatek_ts_fw.bin" > novatek_ts_fw.bin
-          ```
-          Then either put the file into firmware/ of this workflow repo,
-          or pass its raw URL in the touch_fw_url input,
-          or untick strict_touch to build anyway.
+          The NT36672C is a no-flash touch IC, so the kernel has to upload its firmware.
+
+          Place the correct firmware file in the firmware/ folder of this workflow repository.
+
+          Alternatively, disable strict_touch to build anyway, but touchscreen operation is not guaranteed.
           MSG
           }
 
-          # CI-only tweaks. Do NOT force LTO_NONE: the X6815C config uses ThinLTO + CFI
-          # (CFI depends on LTO_CLANG) and the stock vendor modules expect that ABI.
+          # Do NOT force LTO_NONE.
+          # Keep stock vendor module ABI settings.
           : > ci.config
+
           echo 'CONFIG_DEBUG_INFO=n' >> ci.config
+
           if [ "$BPF" = "true" ]; then
             for c in $BPF_REQUIRED $ANDROID_REQUIRED $ANDROID_OPTIONAL; do
               echo "CONFIG_${c}=y" >> ci.config
             done
-            # lmkd needs PSI active by default (no psi=1 on the cmdline required)
+
             echo 'CONFIG_PSI_DEFAULT_DISABLED=n' >> ci.config
           fi
-          for kv in $TOUCH_DONOR_CONFIG; do
-            case "$kv" in
-              CONFIG_*=*) echo "$kv" >> ci.config ;;
-              *) echo "::warning::Ignoring touch_donor_config item (need CONFIG_X=y): $kv" ;;
-            esac
-          done
 
           kmake "$DEFCONFIG"
 
-          # Built-in firmware that is not in the tree breaks the build
-          # ("No rule to make target firmware/novatek_ts_fw.bin"), so missing files are
-          # dropped from CONFIG_EXTRA_FIRMWARE. For the touch IC that is NOT harmless:
-          # with strict_touch on, the build stops here instead of shipping a dead touchscreen.
+          # Built-in firmware validation
           FWDIR=$(sed -n 's/^CONFIG_EXTRA_FIRMWARE_DIR="\(.*\)"/\1/p' out/.config)
           FWLIST=$(sed -n 's/^CONFIG_EXTRA_FIRMWARE="\(.*\)"/\1/p' out/.config)
+
           KEEP=""
           MISSING=""
+
           for f in $FWLIST; do
             if [ -f "${FWDIR:-firmware}/$f" ]; then
               KEEP="$KEEP $f"
             else
               MISSING="$MISSING $f"
-              echo "::warning::Built-in firmware '$f' is missing from ${FWDIR:-firmware}/, removing it from CONFIG_EXTRA_FIRMWARE (add it to firmware/ in the workflow repo or use touch_fw_url to embed it)"
+              echo "::warning::Built-in firmware '$f' is missing, removing it from CONFIG_EXTRA_FIRMWARE"
             fi
           done
+
           KEEP="${KEEP# }"
 
           TOUCH_FW_MISSING=$(for f in $MISSING; do echo "$f"; done | grep -iE 'novatek|nt36|nvt' || true)
+
           if [ -n "$TOUCH_FW_MISSING" ]; then
             if [ "$STRICT_TOUCH" = "true" ]; then
-              echo "::error::Touch firmware missing: $TOUCH_FW_MISSING (see the job summary for how to get it, or disable strict_touch)"
+              echo "::error::Touch firmware missing: $TOUCH_FW_MISSING"
               touch_help
               exit 1
             else
-              echo "::warning::Touch firmware missing ($TOUCH_FW_MISSING), building anyway: touch will only work if the bootloader preloads the IC or the driver finds the file at runtime"
+              echo "::warning::Touch firmware missing ($TOUCH_FW_MISSING), building anyway"
             fi
           fi
 
@@ -770,56 +674,64 @@ jobs:
           [ "$KEEP" != "$FWLIST" ] && echo "CONFIG_EXTRA_FIRMWARE=\"$KEEP\"" > fw.config
 
           FRAGS=()
+
           [ -s fw.config ] && FRAGS+=(fw.config)
-          # The port's own fragment (ACCDET dup-symbol fix, MI_HARDWARE_ID / get_hw_sku, SCS off, ...)
-          [ -f x6815c-port/configs/X6815C_lineage.config ] && FRAGS+=(x6815c-port/configs/X6815C_lineage.config)
+
+          [ -f x6815c-port/configs/X6815C_lineage.config ] && \
+            FRAGS+=(x6815c-port/configs/X6815C_lineage.config)
+
           FRAGS+=(ci.config)
+
           scripts/kconfig/merge_config.sh -m -O out out/.config "${FRAGS[@]}"
           kmake olddefconfig
 
           FAIL=0
+
           {
             echo "### Config check"
-            echo "defconfig: \`$DEFCONFIG\`  fragments: \`${FRAGS[*]}\`"
+            echo "defconfig: \`$DEFCONFIG\` fragments: \`${FRAGS[*]}\`"
           } >> "$GITHUB_STEP_SUMMARY"
 
-          # Invariants for the stock vendor modules / boot to keep working
+          # Stock vendor module ABI invariants
           if ! grep -q '^# CONFIG_SHADOW_CALL_STACK is not set' out/.config; then
-            echo "::error::CONFIG_SHADOW_CALL_STACK must be off (breaks prebuilt bt_drv_6877.ko via x18)"
+            echo "::error::CONFIG_SHADOW_CALL_STACK must be off"
             FAIL=1
           fi
+
           for c in LTO_CLANG CFI_CLANG MODULES MODVERSIONS; do
             if ! grep -q "^CONFIG_${c}=y" out/.config; then
-              echo "::error::CONFIG_${c} is not enabled (stock ABI expects it)"
+              echo "::error::CONFIG_${c} is not enabled"
               FAIL=1
             fi
           done
 
-          # Touch driver must be enabled, otherwise no input device is ever registered
+          # Touch driver check
           if grep -q '^CONFIG_TOUCHSCREEN_MTK_NT36xxx_NOFLASH_COMMON=y' out/.config; then
             echo "- OK: CONFIG_TOUCHSCREEN_MTK_NT36xxx_NOFLASH_COMMON" >> "$GITHUB_STEP_SUMMARY"
           elif [ "$STRICT_TOUCH" = "true" ]; then
-            echo "::error::CONFIG_TOUCHSCREEN_MTK_NT36xxx_NOFLASH_COMMON is not =y, the touchscreen would be dead"
-            grep -E 'NT36xxx|NT36XXX' out/.config || echo "  no NT36xxx symbol in .config at all"
-            echo "- MISSING: CONFIG_TOUCHSCREEN_MTK_NT36xxx_NOFLASH_COMMON" >> "$GITHUB_STEP_SUMMARY"
+            echo "::error::CONFIG_TOUCHSCREEN_MTK_NT36xxx_NOFLASH_COMMON is not =y"
+            grep -E 'NT36xxx|NT36XXX' out/.config || true
             FAIL=1
           else
             echo "::warning::CONFIG_TOUCHSCREEN_MTK_NT36xxx_NOFLASH_COMMON is not =y"
           fi
 
+          # BPF configuration checks
           if [ "$BPF" = "true" ]; then
             echo "#### BPF + Android runtime" >> "$GITHUB_STEP_SUMMARY"
+
             for c in $BPF_REQUIRED $ANDROID_REQUIRED; do
               if grep -q "^CONFIG_${c}=y" out/.config; then
-                echo "OK      CONFIG_${c}"
+                echo "OK CONFIG_${c}"
                 echo "- OK: CONFIG_${c}" >> "$GITHUB_STEP_SUMMARY"
               else
                 echo "::error::CONFIG_${c} did not stick after olddefconfig"
-                grep -E "(^| )CONFIG_${c}[ =]" out/.config || echo "  symbol not in .config at all (missing in Kconfig or unmet dependency)"
+                grep -E "(^| )CONFIG_${c}[ =]" out/.config || true
                 echo "- MISSING: CONFIG_${c}" >> "$GITHUB_STEP_SUMMARY"
                 FAIL=1
               fi
             done
+
             for c in $ANDROID_OPTIONAL; do
               if grep -q "^CONFIG_${c}=y" out/.config; then
                 echo "- OK (optional): CONFIG_${c}" >> "$GITHUB_STEP_SUMMARY"
@@ -831,7 +743,7 @@ jobs:
           fi
 
           if [ "$FAIL" -ne 0 ]; then
-            echo "::error::Config checks failed. Stopping before the long build."
+            echo "::error::Config checks failed. Stopping before build."
             exit 1
           fi
 
@@ -847,8 +759,6 @@ jobs:
           TARGETS=(Image.gz modules)
           [ "$INC_DTB" = "true" ] && TARGETS+=(dtbs)
 
-          # "LLVM ERROR: IO failure on output stream: Broken pipe" is harmless noise from
-          # Makefile probes like `clang ... | grep -q`; drop just those lines.
           kmake -j"$(nproc)" "${TARGETS[@]}" 2>&1 \
             | sed -u '/LLVM ERROR: IO failure on output stream: Broken pipe/d' \
             | tee build.log
@@ -872,24 +782,27 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
 
           TOBJ=$(find out \( -iname 'nt36*.o' -o -iname 'nvt*.o' -o -iname '*novatek*.o' \) 2>/dev/null | head -n3)
+
           if [ -n "$TOBJ" ]; then
-            echo "Touch driver objects:"; echo "$TOBJ"
+            echo "Touch driver objects:"
+            echo "$TOBJ"
             echo "- OK: touch driver compiled" >> "$GITHUB_STEP_SUMMARY"
           elif [ "$STRICT_TOUCH" = "true" ]; then
-            echo "::error::No Novatek touch object was built, so the kernel has no touch driver"
+            echo "::error::No Novatek touch object was built"
             echo "- MISSING: touch driver was not compiled" >> "$GITHUB_STEP_SUMMARY"
             exit 1
           else
             echo "::warning::No nt36xxx object was built"
           fi
 
-          # Is the firmware blob embedded in vmlinux? (report only)
           EMB=$(llvm-nm out/vmlinux 2>/dev/null | grep -iE '_fw_.*(novatek|nt36|nvt)' | head -n5 || true)
+
           if [ -n "$EMB" ]; then
-            echo "Embedded touch firmware symbols:"; echo "$EMB"
+            echo "Embedded touch firmware symbols:"
+            echo "$EMB"
             echo "- OK: touch firmware embedded in vmlinux" >> "$GITHUB_STEP_SUMMARY"
           else
-            echo "::warning::No embedded touch firmware symbol found in vmlinux (the driver must load it at runtime)"
+            echo "::warning::No embedded touch firmware symbol found"
             echo "- note: no embedded touch firmware in vmlinux" >> "$GITHUB_STEP_SUMMARY"
           fi
 
@@ -900,6 +813,7 @@ jobs:
           INC_MODULES: ${{ inputs.include_modules }}
         run: |
           mkdir -p "$GITHUB_WORKSPACE/dist"
+
           B=out/arch/arm64/boot
           D="$GITHUB_WORKSPACE/dist"
 
@@ -919,11 +833,12 @@ jobs:
 
           if [ "$INC_DTB" = "true" ]; then
             DTB=$(find out/arch/arm64/boot/dts -name 'mt6877*.dtb' | head -n1 || true)
+
             if [ -n "$DTB" ]; then
               cp "$DTB" "$D/dtb"
               echo "Collected dtb: $DTB"
             else
-              echo "::warning::include_dtb is on but no mt6877*.dtb was found; keeping the repo dtb"
+              echo "::warning::No mt6877*.dtb found; keeping repo dtb"
             fi
           fi
 
@@ -933,20 +848,25 @@ jobs:
             ls "$D/modules"
           fi
 
-          # Touch driver built as a module (CONFIG_..._NOFLASH_COMMON=m): keep the .ko as a
-          # separate download so it can be tested with insmod. Never put into the zip.
           TKO=$(find out -name '*.ko' \( -iname 'nt36*' -o -iname 'nvt*' -o -iname '*novatek*' \) 2>/dev/null || true)
+
           if [ -n "$TKO" ]; then
             mkdir -p "$D/touch-modules"
-            for f in $TKO; do cp "$f" "$D/touch-modules/"; done
-            echo "Touch module(s) saved to touch-modules/:"; ls -l "$D/touch-modules"
+
+            for f in $TKO; do
+              cp "$f" "$D/touch-modules/"
+            done
+
+            echo "Touch module(s) saved:"
+            ls -l "$D/touch-modules"
             echo "- touch module(s) built: $(ls "$D/touch-modules" | tr '\n' ' ')" >> "$GITHUB_STEP_SUMMARY"
           else
-            echo "No touch .ko was built (the driver is built-in or its symbol is bool)."
+            echo "No separate touch .ko was built."
           fi
 
           cp out/.config "$D/final.config"
           [ -f out/Module.symvers ] && cp out/Module.symvers "$D/Module.symvers"
+
           echo "KVER=$(make -s kernelversion)" >> "$GITHUB_ENV"
 
       - name: Package AnyKernel3
@@ -957,24 +877,25 @@ jobs:
         run: |
           D="$GITHUB_WORKSPACE/dist"
 
-          # Prefer the AnyKernel3 shipped in the kernel repo: it already has the
-          # X6815C device names, banner and the grounded dtb. Fall back to upstream.
           if [ -f kernel/AnyKernel3/anykernel.sh ]; then
             cp -r kernel/AnyKernel3 ak3
           else
             git clone --depth=1 https://github.com/osm0sis/AnyKernel3 ak3
           fi
+
           rm -rf ak3/.git ak3/.github ak3/README.md
 
-          # drop any stale kernel image / dtb the template shipped, then add ours
           rm -f ak3/Image ak3/Image.gz ak3/Image.gz-dtb
           cp "$D/$KIMG" ak3/
+
           [ -f "$D/dtb" ] && cp "$D/dtb" ak3/dtb
+
           for f in ak3/dtb ak3/Image.gz ak3/Image.gz-dtb ak3/Image; do
-            [ -f "$f" ] && echo "sha256 $(sha256sum "$f" | cut -d' ' -f1)  $f"
+            [ -f "$f" ] && echo "sha256 $(sha256sum "$f" | cut -d' ' -f1) $f"
           done || true
 
           MODFLAG=0
+
           if [ "$INC_MODULES" = "true" ] && ls "$D"/modules/*.ko >/dev/null 2>&1; then
             mkdir -p ak3/modules/vendor/lib/modules
             cp "$D"/modules/*.ko ak3/modules/vendor/lib/modules/
@@ -993,7 +914,9 @@ jobs:
           grep -E '^(kernel.string|do.devicecheck|do.modules|do.cleanup|BLOCK|IS_SLOT_DEVICE|RAMDISK_COMPRESSION|PATCH_VBMETA_FLAG)=' ak3/anykernel.sh || true
 
           ZIP="X6815C-${KVER}${TAG}-run${GITHUB_RUN_NUMBER}.zip"
+
           (cd ak3 && zip -r9 "$D/$ZIP" . -x '*.git*')
+
           unzip -l "$D/$ZIP" | tail -n 25
           echo "ZIP=$ZIP" >> "$GITHUB_ENV"
 
