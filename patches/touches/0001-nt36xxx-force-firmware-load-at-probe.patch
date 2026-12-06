@@ -1,0 +1,48 @@
+diff --git a/drivers/input/touchscreen/nt36xxx_spi.c b/drivers/input/touchscreen/nt36xxx_spi.c
+index 3082168..82b05df 100644
+--- a/drivers/input/touchscreen/nt36xxx_spi.c
++++ b/drivers/input/touchscreen/nt36xxx_spi.c
+@@ -49,6 +49,15 @@
+ #define NVT_DEFAULT_RESET_GPIO  15
+ #define NVT_DEFAULT_IRQ_GPIO    14
+ 
++/*
++ * A readable chip id only proves the SPI bus works: the IC answers in its
++ * bootloader too. So by default always reset it and stream the firmware.
++ * Boot with nt36xxx_spi.force_fw_load=0 to keep a bootloader-preloaded image.
++ */
++static bool force_fw_load = true;
++module_param(force_fw_load, bool, 0644);
++MODULE_PARM_DESC(force_fw_load, "Always reset the IC and stream firmware at probe");
++
+ struct nvt_ts_data {
+ 	struct spi_device *spi;
+ 	struct input_dev *input_dev;
+@@ -183,8 +192,8 @@ static irqreturn_t nvt_ts_irq_thread(int irq, void *dev_id)
+ 
+ 	if (((-sum) & 0xff) != buf[65]) {
+ 		dev_warn_ratelimited(&ts->spi->dev,
+-			"checksum error: sum=0x%02x, csum=0x%02x, expected=0x%02x\n",
+-			sum & 0xff, (-sum) & 0xff, buf[65]);
++			"checksum error: sum=0x%02x, csum=0x%02x, expected=0x%02x, buf[1..8]=%8ph\n",
++			sum & 0xff, (-sum) & 0xff, buf[65], buf + 1);
+ 		mutex_unlock(&ts->lock);
+ 		return IRQ_HANDLED;
+ 	}
+@@ -863,11 +872,14 @@ static int nvt_ts_spi_probe(struct spi_device *spi)
+ 	 * Only perform hardware reset and firmware re-flash if chip identification fails.
+ 	 */
+ 	ret = nvt_check_chip_id(ts);
+-	if (ret == 0) {
++	if (ret == 0 && !force_fw_load) {
+ 		dev_info(&spi->dev, "Touch IC identified; preserving preloaded SRAM firmware from bootloader\n");
+ 		ts->fw_loaded = true;
+ 	} else {
+-		dev_warn(&spi->dev, "Touch IC not identified (ret=%d); performing hw reset and firmware reload\n", ret);
++		if (ret == 0)
++			dev_info(&spi->dev, "Chip id readable; forcing hw reset and firmware load (force_fw_load=1)\n");
++		else
++			dev_warn(&spi->dev, "Touch IC not identified (ret=%d); performing hw reset and firmware reload\n", ret);
+ 		nvt_ts_hw_reset(ts);
+ 
+ 		/* Attempt synchronous load first (e.g. built-in firmware in vmlinux) */
