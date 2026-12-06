@@ -49,6 +49,10 @@ on:
         description: "Touch IC firmware, raw file URL (e.g. novatek_ts_fw.bin pulled from the stock vendor). Blank = use firmware/ of the workflow repo"
         required: false
         default: ""
+      touch_force_fw:
+        description: "Touch fix: always reset the touch IC and stream its firmware at probe (the stock-style preload is not happening on this phone)"
+        type: boolean
+        default: true
       touch_donor_repo:
         description: "Optional donor kernel repo to take a touch driver from: URL, then optional branch (space separated). Blank = off. With paths blank it only reports what the donor has (discovery)"
         required: false
@@ -449,6 +453,59 @@ jobs:
             done
           done
           [ "$FOUND" -eq 1 ] || echo "No port patches found (x6815c-port/patches or patches)."
+
+      - name: Touch fix (always reset IC and stream firmware at probe)
+        if: ${{ inputs.touch_force_fw }}
+        working-directory: kernel
+        run: |
+          if [ ! -f drivers/input/touchscreen/nt36xxx_spi.c ]; then
+            echo "No nt36xxx_spi.c in this tree, skipping the touch fix."
+            exit 0
+          fi
+          python3 - <<'PY'
+          import sys
+          p = "drivers/input/touchscreen/nt36xxx_spi.c"
+          s = open(p).read()
+          if "force_fw_load" in s:
+              print("touch fix already present, skipping")
+              sys.exit(0)
+
+          edits = [
+           # 1) module parameter
+           ("#define NVT_DEFAULT_IRQ_GPIO    14\n",
+            "#define NVT_DEFAULT_IRQ_GPIO    14\n"
+            "\n"
+            "/*\n"
+            " * A readable chip id only proves the SPI bus works: the IC answers in its\n"
+            " * bootloader too. So by default always reset it and stream the firmware.\n"
+            " * Boot with nt36xxx_spi.force_fw_load=0 to keep a bootloader-preloaded image.\n"
+            " */\n"
+            "static bool force_fw_load = true;\n"
+            "module_param(force_fw_load, bool, 0644);\n"
+            "MODULE_PARM_DESC(force_fw_load, \"Always reset the IC and stream firmware at probe\");\n"),
+           # 2) do not trust the chip id as proof that firmware is running
+           ("\tret = nvt_check_chip_id(ts);\n\tif (ret == 0) {\n",
+            "\tret = nvt_check_chip_id(ts);\n\tif (ret == 0 && !force_fw_load) {\n"),
+           ("\t\tdev_warn(&spi->dev, \"Touch IC not identified (ret=%d); performing hw reset and firmware reload\\n\", ret);\n",
+            "\t\tif (ret == 0)\n"
+            "\t\t\tdev_info(&spi->dev, \"Chip id readable; forcing hw reset and firmware load (force_fw_load=1)\\n\");\n"
+            "\t\telse\n"
+            "\t\t\tdev_warn(&spi->dev, \"Touch IC not identified (ret=%d); performing hw reset and firmware reload\\n\", ret);\n"),
+           # 3) show the first bytes of a bad packet
+           ("\t\t\t\"checksum error: sum=0x%02x, csum=0x%02x, expected=0x%02x\\n\",\n\t\t\tsum & 0xff, (-sum) & 0xff, buf[65]);\n",
+            "\t\t\t\"checksum error: sum=0x%02x, csum=0x%02x, expected=0x%02x, buf[1..8]=%8ph\\n\",\n\t\t\tsum & 0xff, (-sum) & 0xff, buf[65], buf + 1);\n"),
+          ]
+          for i, (old, new) in enumerate(edits, 1):
+              if s.count(old) != 1:
+                  print("::warning::touch fix: pattern %d not found exactly once (driver changed?), nothing patched" % i)
+                  sys.exit(0)
+              s = s.replace(old, new)
+          open(p, "w").write(s)
+          print("touch fix applied: force_fw_load + checksum debug")
+          PY
+          if grep -q 'force_fw_load' drivers/input/touchscreen/nt36xxx_spi.c; then
+            echo "- touch fix active: force_fw_load" >> "$GITHUB_STEP_SUMMARY"
+          fi
 
       - name: Apply touch patches (patches/touch/*.patch of the workflow repo)
         working-directory: kernel
@@ -874,6 +931,18 @@ jobs:
             mkdir -p "$D/modules"
             find out -name '*.ko' -exec cp {} "$D/modules/" \;
             ls "$D/modules"
+          fi
+
+          # Touch driver built as a module (CONFIG_..._NOFLASH_COMMON=m): keep the .ko as a
+          # separate download so it can be tested with insmod. Never put into the zip.
+          TKO=$(find out -name '*.ko' \( -iname 'nt36*' -o -iname 'nvt*' -o -iname '*novatek*' \) 2>/dev/null || true)
+          if [ -n "$TKO" ]; then
+            mkdir -p "$D/touch-modules"
+            for f in $TKO; do cp "$f" "$D/touch-modules/"; done
+            echo "Touch module(s) saved to touch-modules/:"; ls -l "$D/touch-modules"
+            echo "- touch module(s) built: $(ls "$D/touch-modules" | tr '\n' ' ')" >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "No touch .ko was built (the driver is built-in or its symbol is bool)."
           fi
 
           cp out/.config "$D/final.config"
