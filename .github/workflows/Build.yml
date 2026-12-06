@@ -1040,4 +1040,3 @@ jobs:
           files: |
             dist/${{ env.ZIP }}
             dist/final.config
-novatek_ts_fw.bin
