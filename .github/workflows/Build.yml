@@ -49,6 +49,18 @@ on:
         description: "Touch IC firmware, raw file URL (e.g. novatek_ts_fw.bin pulled from the stock vendor). Blank = use firmware/ of the workflow repo"
         required: false
         default: ""
+      touch_donor_repo:
+        description: "Optional donor kernel repo to take a touch driver from: URL, then optional branch (space separated). Blank = off. With paths blank it only reports what the donor has (discovery)"
+        required: false
+        default: ""
+      touch_donor_paths:
+        description: "Paths to copy from the donor over this tree, space separated (e.g. drivers/input/touchscreen/nt36xxx_spi.c). Only drivers/, include/, arch/arm64/boot/dts/ allowed. Blank = discovery only"
+        required: false
+        default: ""
+      touch_donor_config:
+        description: "Extra kernel configs for the donor driver, space separated (e.g. CONFIG_TOUCHSCREEN_FOO=y)"
+        required: false
+        default: ""
       patch_urls:
         description: "Extra patches: raw .patch/.diff URLs, space or newline separated (applied in order, build fails if one does not apply)"
         required: false
@@ -151,6 +163,51 @@ jobs:
             row "AnyKernel3/dtb" "absent (the zip will keep the device's current dtb)"
           fi
 
+      - name: Touch driver dump (report only, so exact patches can be written)
+        working-directory: kernel
+        run: |
+          S=drivers/input/touchscreen/nt36xxx_spi.c
+          OUT="$GITHUB_WORKSPACE/touch-debug"
+          mkdir -p "$OUT"
+          if [ ! -f "$S" ]; then
+            echo "No $S in this source, nothing to dump."
+            exit 0
+          fi
+          cp "$S" "$OUT/"
+
+          # Device tree sources that mention the touch IC
+          grep -rIl --include='*.dts*' -iE 'nt36|novatek|nvt' arch/arm64/boot/dts 2>/dev/null | head -n 6 > "$OUT/dts-files.txt" || true
+          while read -r f; do [ -n "$f" ] && cp "$f" "$OUT/$(basename "$f")"; done < "$OUT/dts-files.txt"
+
+          show() {   # $1 regex, $2 lines before, $3 lines after
+            grep -nE "$1" "$S" | cut -d: -f1 | head -n 3 | while read -r n; do
+              a=$((n-$2)); [ "$a" -lt 1 ] && a=1
+              echo "--- $S:$a-$((n+$3))  [match: $1]"
+              sed -n "${a},$((n+$3))p" "$S"
+            done
+          }
+
+          {
+            echo "### Touch driver excerpts ($S, $(wc -l < "$S") lines)"
+            echo '```c'
+            show 'request_firmware'                              6 45
+            show 'static int .*probe'                            2 70
+            show 'static .*(reset|rst)[a-z_]*\('                 2 40
+            show 'spi_setup|max_speed_hz|spi->mode'              6 12
+            show 'EPROBE_DEFER|regulator_get|gpio_request|devm_gpio' 4 14
+            show 'bootloader|boot_update|fw_update|Download_Firmware' 2 40
+            echo '```'
+            echo "### Touch device-tree node"
+            echo '```dts'
+            while read -r f; do
+              [ -z "$f" ] && continue
+              echo "// $f"
+              grep -nE -B3 -A40 'touch@|novatek|nt36|nvt' "$f" | head -n 120
+            done < "$OUT/dts-files.txt"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          echo "Dumped $(wc -l < "$S")-line driver and $(wc -l < "$OUT/dts-files.txt") dts file(s) to touch-debug/"
+
       - name: Resolve defconfig
         working-directory: kernel
         env:
@@ -245,6 +302,64 @@ jobs:
           key: ccache-x6815c-${{ github.run_id }}
           restore-keys: ccache-x6815c-
 
+      - name: Touch driver donor (discover or graft from another kernel repo)
+        if: ${{ inputs.touch_donor_repo != '' }}
+        working-directory: kernel
+        env:
+          DONOR: ${{ inputs.touch_donor_repo }}
+          DPATHS: ${{ inputs.touch_donor_paths }}
+        run: |
+          set -e
+          read -r DREPO DBRANCH <<< "$DONOR"
+          D="$RUNNER_TEMP/donor"
+          rm -rf "$D"
+          if [ -n "$DBRANCH" ]; then
+            git clone --depth=1 -b "$DBRANCH" "$DREPO" "$D"
+          else
+            git clone --depth=1 "$DREPO" "$D"
+          fi
+          git -C "$D" log -1 --oneline
+
+          {
+            echo "### Touch donor: $DREPO $DBRANCH"
+            echo "Novatek-looking files in the donor:"
+            echo '```'
+            (cd "$D" && find drivers arch/arm64/boot/dts -type f \( -iname '*nt36*' -o -iname '*nvt*' -o -iname '*novatek*' \) 2>/dev/null | head -n 60) || true
+            echo '```'
+            echo "Bus type of the touch drivers (SPI / I2C):"
+            echo '```'
+            (cd "$D" && grep -rlE 'spi_driver|module_spi_driver' drivers/input/touchscreen 2>/dev/null | grep -iE 'nt36|nvt|novatek' | head -n 20 | sed 's/^/SPI  /') || true
+            (cd "$D" && grep -rlE 'i2c_driver|module_i2c_driver' drivers/input/touchscreen 2>/dev/null | grep -iE 'nt36|nvt|novatek' | head -n 20 | sed 's/^/I2C  /') || true
+            echo '```'
+            echo "Kconfig symbols and DT compatibles:"
+            echo '```'
+            grep -rhE '^config .*(NT36|NVT|NOVATEK)' --include=Kconfig "$D/drivers" 2>/dev/null | sort -u | head -n 30 || true
+            grep -rhoE 'compatible = "[^"]*(nt36|nvt|novatek)[^"]*"' "$D/arch/arm64/boot/dts" "$D/drivers/input/touchscreen" 2>/dev/null | sort -u | head -n 20 || true
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          if [ -z "$DPATHS" ]; then
+            echo "touch_donor_paths is empty: discovery only, nothing was copied."
+            exit 0
+          fi
+
+          for rel in $DPATHS; do
+            case "$rel" in
+              drivers/*|include/*|arch/arm64/boot/dts/*) ;;
+              *) echo "::error::Refusing path '$rel' (allowed: drivers/, include/, arch/arm64/boot/dts/)"; exit 1;;
+            esac
+            case "$rel" in *..*) echo "::error::Refusing path '$rel'"; exit 1;; esac
+            if [ ! -e "$D/$rel" ]; then
+              echo "::error::Donor has no $rel"
+              exit 1
+            fi
+            mkdir -p "$(dirname "$rel")"
+            rm -rf "./$rel"
+            cp -a "$D/$rel" "./$rel"
+            echo "Grafted: $rel"
+            echo "- grafted from donor: \`$rel\`" >> "$GITHUB_STEP_SUMMARY"
+          done
+
       - name: Fix known source issues (Kconfig, Makefiles, firmware)
         working-directory: kernel
         env:
@@ -334,6 +449,29 @@ jobs:
             done
           done
           [ "$FOUND" -eq 1 ] || echo "No port patches found (x6815c-port/patches or patches)."
+
+      - name: Apply touch patches (patches/touch/*.patch of the workflow repo)
+        working-directory: kernel
+        run: |
+          shopt -s nullglob
+          PATCHES=("$GITHUB_WORKSPACE"/patches/touch/*.patch)
+          if [ ${#PATCHES[@]} -eq 0 ]; then
+            echo "No patches in patches/touch/."
+            exit 0
+          fi
+          for p in "${PATCHES[@]}"; do
+            if git apply --reverse --check "$p" 2>/dev/null; then
+              echo "Already in source: $(basename "$p")"
+            elif git apply --check "$p" 2>/dev/null; then
+              git apply "$p"
+              echo "Applied: $(basename "$p")"
+              echo "- touch patch applied: $(basename "$p")" >> "$GITHUB_STEP_SUMMARY"
+            else
+              echo "::error::Touch patch does not apply: $(basename "$p")"
+              git apply --check "$p" || true
+              exit 1
+            fi
+          done
 
       - name: Apply BPF patches (optional, patches/bpf/*.patch)
         if: ${{ inputs.enable_bpf }}
@@ -501,6 +639,7 @@ jobs:
         env:
           BPF: ${{ inputs.enable_bpf }}
           STRICT_TOUCH: ${{ inputs.strict_touch }}
+          TOUCH_DONOR_CONFIG: ${{ inputs.touch_donor_config }}
         run: |
           source "$KMAKE_ENV"
 
@@ -532,6 +671,12 @@ jobs:
             # lmkd needs PSI active by default (no psi=1 on the cmdline required)
             echo 'CONFIG_PSI_DEFAULT_DISABLED=n' >> ci.config
           fi
+          for kv in $TOUCH_DONOR_CONFIG; do
+            case "$kv" in
+              CONFIG_*=*) echo "$kv" >> ci.config ;;
+              *) echo "::warning::Ignoring touch_donor_config item (need CONFIG_X=y): $kv" ;;
+            esac
+          done
 
           kmake "$DEFCONFIG"
 
@@ -669,12 +814,12 @@ jobs:
             echo "### Touch build check"
           } >> "$GITHUB_STEP_SUMMARY"
 
-          TOBJ=$(find out -name 'nt36xxx*.o' 2>/dev/null | head -n3)
+          TOBJ=$(find out \( -iname 'nt36*.o' -o -iname 'nvt*.o' -o -iname '*novatek*.o' \) 2>/dev/null | head -n3)
           if [ -n "$TOBJ" ]; then
             echo "Touch driver objects:"; echo "$TOBJ"
             echo "- OK: touch driver compiled" >> "$GITHUB_STEP_SUMMARY"
           elif [ "$STRICT_TOUCH" = "true" ]; then
-            echo "::error::No nt36xxx object was built, so the kernel has no touch driver"
+            echo "::error::No Novatek touch object was built, so the kernel has no touch driver"
             echo "- MISSING: touch driver was not compiled" >> "$GITHUB_STEP_SUMMARY"
             exit 1
           else
@@ -800,6 +945,14 @@ jobs:
         with:
           name: X6815C-build-${{ github.run_number }}
           path: dist/*
+
+      - name: Upload touch debug files
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: touch-debug-${{ github.run_number }}
+          path: touch-debug/*
+          if-no-files-found: ignore
 
       - name: Upload build log
         if: always()
